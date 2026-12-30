@@ -1,0 +1,229 @@
+namespace bloodvm
+
+extern service Kvm {
+    fn finish() = "bvm_finish"
+    fn create(ram: u64) -> i32 = "bvm_create"
+    fn write(addr: u64, data: [u8]) -> i32 = "bvm_write"
+    fn start(entry: u64, params: u64, interactive: bool) -> i32 = "bvm_start"
+    fn step(mut port: u32, mut value: u8) -> i32 = "bvm_step"
+    fn reply(value: u8) = "bvm_reply"
+    fn input() -> i32 = "bvm_input"
+    fn output(value: u8) = "bvm_output"
+    fn irq(level: bool) -> i32 = "bvm_irq"
+}
+
+priv const RAM: u64 = 512 * 1024 * 1024
+priv const ENTRY: u64 = 0x1000000
+priv const PARAMS: u64 = 0x7000
+priv const CMD: u64 = 0x20000
+
+priv fn put(mut buf: Vec<u8>, at: u64, value: u64, width: u64) {
+    for i in 0..width {
+        buf[at + i] = ((value >> (8 * i)) & 255).to_u8()
+    }
+}
+
+priv fn payload(k: [u8]) -> u64 {
+    // The setup header starts with the ASCII signature HdrS at 0x202.
+    if k.len() < 0x270 || k[0x202] != 72 || k[0x203] != 100 || k[0x204] != 114 || k[0x205] != 83 {
+        return 0
+    }
+    // Require a modern, high-loaded relocatable bzImage.
+    if k[0x1fe] != 0x55 || k[0x1ff] != 0xaa || k[0x207] != 2 ||
+        k[0x206] < 10 || (k[0x211] & 1) == 0 { return 0 }
+    let sectors = k[0x1f1].to_u64()
+    let offset = (1 + if sectors == 0 { 4u64 } else { sectors }) * 512
+    if offset >= k.len() || k[0x234] == 0 { return 0 }
+    offset
+}
+
+priv fn boot_page(k: [u8], base: u64, size: u64) -> Vec<u8> {
+    let p = Vec.filled<u8>(4096, 0)
+    for i in 0x1f1..0x26c { p[i] = k[i] }
+    p[0x210] = 255
+    put(mut p, 0x214, ENTRY, 4)
+    put(mut p, 0x218, base, 4)
+    put(mut p, 0x21c, size, 4)
+    put(mut p, 0x228, CMD, 4)
+    // Two E820 RAM ranges leave a hole for legacy PC hardware.
+    p[0x1e8] = 2
+    put(mut p, 0x2d0 + 8, 0x9fc00, 8)
+    p[0x2d0 + 16] = 1
+    put(mut p, 0x2e4, 0x100000, 8)
+    put(mut p, 0x2e4 + 8, RAM - 0x100000, 8)
+    p[0x2e4 + 16] = 1
+    p
+}
+
+@derive(Copy)
+priv struct Serial {
+    ier: u8
+    lcr: u8
+    mcr: u8
+    scratch: u8
+    rx: i32
+    tx: bool
+    irq: bool
+}
+
+priv fn serial() -> Serial {
+    Serial { ier: 0, lcr: 0, mcr: 0, scratch: 0, rx: -1, tx: false, irq: false }
+}
+
+priv fn pending(s: Serial) -> u8 {
+    if s.rx >= 0 && (s.ier & 1) != 0 { return 4 }
+    if s.tx && (s.ier & 2) != 0 { return 2 }
+    1
+}
+
+priv fn read_port(mut s: Serial, reg: u32) -> u8 {
+    if reg < 2 && (s.lcr & 128) != 0 { return 0 }
+    match reg {
+        0 => {
+            let ch = s.rx
+            s.rx = -1
+            if ch < 0 { 0 } else { ch.to_u8() }
+        }
+        1 => s.ier
+        2 => {
+            let reason = pending(s)
+            if reason == 2 { s.tx = false }
+            reason
+        }
+        3 => s.lcr
+        4 => s.mcr
+        5 => if s.rx < 0 { 96 } else { 97 }
+        6 => if (s.mcr & 16) != 0 { (s.mcr & 15) << 4 } else { 176 }
+        7 => s.scratch
+        _ => 255
+    }
+}
+
+priv fn write_port(mut s: Serial, reg: u32, v: u8) needs { Kvm } {
+    if reg < 2 && (s.lcr & 128) != 0 { return }
+    match reg {
+        0 => {
+            Kvm.output(v)
+            s.tx = true
+        }
+        1 => {
+            if (s.ier & 2) == 0 { s.tx = true }
+            s.ier = v & 15
+        }
+        3 => s.lcr = v
+        4 => s.mcr = v
+        7 => s.scratch = v
+        _ => {}
+    }
+}
+
+// One pass through this loop handles a timer tick or a single byte of port I/O.
+priv fn run(interactive: bool, trace: bool) -> u8 needs { Kvm, std.sys.Stdio } {
+    let reads = 0u64
+    let writes = 0u64
+    let irqs = 0u64
+    let uart = serial()
+    let port: u32 = 0
+    let value: u8 = 0
+    loop {
+        let event = Kvm.step(mut port, mut value)
+        if event < 0 { return 1 }
+        if event == 0 && interactive && uart.rx < 0 {
+            uart.rx = Kvm.input()
+            if uart.rx == 29 { break }
+        }
+        if event == 2 && port == 0x64 && value == 254 { break }
+        let com = port >= 0x3f8 && port < 0x400
+        if event == 1 {
+            if com { reads += 1 }
+            Kvm.reply(if com { read_port(mut uart, port - 0x3f8) } else { 255 })
+        }
+        if event == 2 && com {
+            writes += 1
+            write_port(mut uart, port - 0x3f8, value)
+        }
+        let high = pending(uart) != 1
+        if high != uart.irq {
+            if Kvm.irq(high) != 0 { return 1 }
+            if high { irqs += 1 }
+            uart.irq = high
+        }
+    }
+    if trace {
+        std.sys.Stdio.eprintln("COM1: $reads reads, $writes writes, $irqs IRQ4 assertions")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let smoke = args.len() == 1 && args[0] == "--smoke"
+    if args.len() != 0 && !smoke {
+        std.sys.Stdio.eprintln("usage: bloodvm [--smoke]")
+        return 2
+    }
+    let kernel = std.sys.Fs.read("build/vmlinuz")?
+    let initrd = std.sys.Fs.read("build/initramfs.gz")?
+    let offset = payload(kernel)
+    if offset == 0 || kernel.len() > RAM / 4 || initrd.len() > RAM / 2 || initrd.is_empty() {
+        std.sys.Stdio.eprintln("Invalid kernel or initramfs")
+        return 1
+    }
+    let base = ((RAM - initrd.len()) / 4096) * 4096
+    let page = boot_page(kernel, base, initrd.len())
+    let cmd = "console=ttyS0,115200 acpi=off reboot=k panic=-1 pci=off noapic i8042.nokbd i8042.noaux"
+    if smoke { cmd.push(" bloodvm.smoke=1") } else { cmd.push(" quiet") }
+    let line = std.bytes.of_str(cmd)
+    line.push(0)
+    let trace = std.sys.Env.var("BLOODVM_TRACE").is_some()
+    if trace {
+        let bytes = initrd.len()
+        std.sys.Stdio.eprintln("bzImage payload offset=$offset, initramfs=$bytes bytes at GPA $base")
+    }
+    provide { Kvm } {
+        if Kvm.create(RAM) != 0 { return 1 }
+        if Kvm.write(ENTRY, kernel[offset..kernel.len()]) != 0 ||
+            Kvm.write(PARAMS, page) != 0 || Kvm.write(CMD, line) != 0 ||
+            Kvm.write(base, initrd) != 0 { return 1 }
+        if Kvm.start(ENTRY, PARAMS, !smoke) != 0 { return 1 }
+        let status = run(!smoke, trace)
+        Kvm.finish()
+        return status
+    }
+}
+
+test "bzImage setup sectors include the boot sector" {
+    let k = Vec.filled<u8>(4096, 0)
+    assert payload(k) == 0
+    put(mut k, 0x1fe, 0xaa55, 2)
+    put(mut k, 0x202, 0x53726448, 4)
+    put(mut k, 0x206, 0x020f, 2)
+    k[0x211] = 1
+    k[0x234] = 1
+    assert payload(k) == 2560
+    k[0x1f1] = 3
+    assert payload(k) == 2048
+    k[0x1f1] = 7
+    assert payload(k) == 0
+}
+
+test "boot page uses little endian pointers and two E820 ranges" {
+    let k = Vec.filled<u8>(4096, 0)
+    let p = boot_page(k, 0x1abc0000, 0x123456)
+    assert p[0x21a] == 0xbc && p[0x21b] == 0x1a
+    assert p[0x21c] == 0x56 && p[0x21e] == 0x12
+    assert p[0x1e8] == 2 && p[0x2e6] == 16
+    assert p[0x2f4] == 1
+}
+
+test "UART acknowledges transmit and prioritizes receive" {
+    let s = serial()
+    s.ier = 3
+    s.tx = true
+    s.rx = 65
+    assert read_port(mut s, 2) == 4
+    assert read_port(mut s, 0) == 65
+    assert read_port(mut s, 2) == 2
+    assert read_port(mut s, 2) == 1
+    assert read_port(mut s, 5) == 96
+}

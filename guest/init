@@ -1,0 +1,24 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=linux HOME=/root
+mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+set -e
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /run /tmp
+mount -t devpts devpts /dev/pts
+hostname bloodvm
+cd /root
+echo "BloodVM | Alpine $(cat /etc/alpine-release) | $(uname -r)"
+case " $(cat /proc/cmdline) " in
+    *" bloodvm.smoke=1 "*)
+        fastfetch --logo none --pipe true --structure OS:Kernel:Uptime:Shell:CPU:Memory
+        echo 'BLOODVM_FASTFETCH_OK'
+        ;;
+    *)
+        fastfetch --logo alpine --structure Title:Separator:OS:Kernel:Uptime:Shell:CPU:Memory
+        echo 'Type exit to stop BloodVM. Ctrl+] disconnects immediately.'
+        setsid /bin/sh -c 'exec /bin/sh -i </dev/ttyS0 >/dev/ttyS0 2>&1' || true
+        ;;
+esac
+reboot -f
